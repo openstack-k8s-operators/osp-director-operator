@@ -142,11 +142,10 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 
-	namespace, err := getWatchNamespace()
+	namespaces, err := getWatchNamespaces()
 	if err != nil {
 		setupLog.Error(err, "failed to get WatchNamespace")
 		os.Exit(1)
-
 	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
@@ -256,23 +255,16 @@ func main() {
 		// LeaderElectionReleaseOnCancel: true,
 	}
 
-	// create multi namespace cache if list of namespaces
-	if strings.Contains(namespace, ",") {
-		// Watch multiple namespaces
-		namespaces := strings.Split(namespace, ",")
-		defaultNamespaces := make(map[string]cache.Config)
-		for _, ns := range namespaces {
-			defaultNamespaces[ns] = cache.Config{}
-		}
-		options.Cache.DefaultNamespaces = defaultNamespaces
-		setupLog.Info(fmt.Sprintf("Namespaces added to the cache: %s", namespace))
-	} else if namespace != "" {
-		// Watch single namespace
-		options.Cache.DefaultNamespaces = map[string]cache.Config{
-			namespace: {},
-		}
+	// Restrict the cache to the watched namespaces. Cluster-wide watching is
+	// intentionally not supported: the operator runs with a cluster-scoped
+	// ServiceAccount, so reconciling CRs from arbitrary namespaces would let
+	// users with namespace-scoped edit rights drive privileged operations.
+	defaultNamespaces := make(map[string]cache.Config)
+	for _, ns := range namespaces {
+		defaultNamespaces[ns] = cache.Config{}
 	}
-	// If namespace is empty, watch all namespaces (default behavior)
+	options.Cache.DefaultNamespaces = defaultNamespaces
+	setupLog.Info(fmt.Sprintf("Namespaces added to the cache: %s", strings.Join(namespaces, ",")))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), options)
 	if err != nil {
@@ -596,16 +588,39 @@ func main() {
 	}
 }
 
-// getWatchNamespace returns the Namespace the operator should be watching for changes
-func getWatchNamespace() (string, error) {
+// getWatchNamespaces returns the list of namespaces the operator should be
+// watching for changes, parsed from the comma separated WATCH_NAMESPACE env var.
+// An unset or empty value is rejected: the operator does not support running
+// with cluster scope.
+func getWatchNamespaces() ([]string, error) {
 	// WatchNamespaceEnvVar is the constant for env variable WATCH_NAMESPACE
-	// which specifies the Namespace to watch.
-	// An empty value means the operator is running with cluster scope.
+	// which specifies the Namespace(s) to watch.
 	var watchNamespaceEnvVar = "WATCH_NAMESPACE"
 
-	ns, found := os.LookupEnv(watchNamespaceEnvVar)
+	value, found := os.LookupEnv(watchNamespaceEnvVar)
 	if !found {
-		return "", fmt.Errorf("%s must be set", watchNamespaceEnvVar)
+		return nil, fmt.Errorf("%s must be set", watchNamespaceEnvVar)
 	}
-	return ns, nil
+	return parseWatchNamespaces(value)
+}
+
+// parseWatchNamespaces splits a comma separated namespace list, trimming
+// whitespace and dropping empty entries. It returns an error if no namespace
+// remains, as an empty list would mean watching all namespaces.
+func parseWatchNamespaces(value string) ([]string, error) {
+	namespaces := []string{}
+	seen := map[string]bool{}
+	for _, ns := range strings.Split(value, ",") {
+		ns = strings.TrimSpace(ns)
+		if ns == "" || seen[ns] {
+			continue
+		}
+		seen[ns] = true
+		namespaces = append(namespaces, ns)
+	}
+	if len(namespaces) == 0 {
+		return nil, fmt.Errorf("WATCH_NAMESPACE must list at least one namespace; " +
+			"watching all namespaces is not supported")
+	}
+	return namespaces, nil
 }
