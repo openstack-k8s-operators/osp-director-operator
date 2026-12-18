@@ -20,8 +20,10 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -145,6 +147,20 @@ func main() {
 	namespaces, err := getWatchNamespaces()
 	if err != nil {
 		setupLog.Error(err, "failed to get WatchNamespace")
+		os.Exit(1)
+	}
+
+	operatorNamespace, err := getOperatorNamespace(serviceAccountNamespaceFile)
+	if err != nil {
+		setupLog.Error(err, "failed to determine the operator namespace")
+		os.Exit(1)
+	}
+	if operatorNamespace == "" {
+		// Not running in a pod (e.g. "make run"): the manager uses the
+		// caller's kubeconfig credentials, not the operator ServiceAccount.
+		setupLog.Info("operator namespace not found, skipping WATCH_NAMESPACE namespace check")
+	} else if err := validateOperatorNamespace(operatorNamespace, namespaces); err != nil {
+		setupLog.Error(err, "invalid WATCH_NAMESPACE")
 		os.Exit(1)
 	}
 
@@ -623,4 +639,39 @@ func parseWatchNamespaces(value string) ([]string, error) {
 			"watching all namespaces is not supported")
 	}
 	return namespaces, nil
+}
+
+// serviceAccountNamespaceFile holds the namespace of the pod's ServiceAccount,
+// i.e. the namespace the operator is installed in.
+const serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+// getOperatorNamespace returns the namespace the operator runs in, read from
+// the ServiceAccount namespace file. It returns an empty string if the file
+// does not exist, which is the case when the manager runs outside a pod.
+func getOperatorNamespace(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// validateOperatorNamespace makes sure the operator's own namespace is one of
+// the watched namespaces. The operator acts with its own ServiceAccount, which
+// holds cluster-scoped permissions. Users with edit/admin in a watched
+// namespace can drive that ServiceAccount through the CRs, which is only
+// acceptable when they could already run pods as it, i.e. when the
+// ServiceAccount lives in a watched namespace (OwnNamespace install).
+func validateOperatorNamespace(operatorNamespace string, namespaces []string) error {
+	for _, ns := range namespaces {
+		if ns == operatorNamespace {
+			return nil
+		}
+	}
+	return fmt.Errorf("the operator namespace %q must be one of the WATCH_NAMESPACE namespaces %v; "+
+		"installing the operator in a namespace it does not watch is not supported",
+		operatorNamespace, namespaces)
 }

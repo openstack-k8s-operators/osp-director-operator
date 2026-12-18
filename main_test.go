@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -39,5 +41,33 @@ func TestParseWatchNamespaces(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGetOperatorNamespace(t *testing.T) {
+	dir := t.TempDir()
+
+	ns, err := getOperatorNamespace(filepath.Join(dir, "missing"))
+	if err != nil || ns != "" {
+		t.Fatalf("missing file: got %q, %v; want empty, nil", ns, err)
+	}
+
+	path := filepath.Join(dir, "namespace")
+	if err := os.WriteFile(path, []byte("openstack\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ns, err = getOperatorNamespace(path)
+	if err != nil || ns != "openstack" {
+		t.Fatalf("got %q, %v; want \"openstack\", nil", ns, err)
+	}
+}
+
+func TestValidateOperatorNamespace(t *testing.T) {
+	watched := []string{"openstack", "openshift-machine-api", "openshift-sriov-network-operator"}
+	if err := validateOperatorNamespace("openstack", watched); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if err := validateOperatorNamespace("osp-operators", watched); err == nil {
+		t.Fatal("expected error for an operator namespace that is not watched")
 	}
 }
